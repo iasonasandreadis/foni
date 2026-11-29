@@ -1,7 +1,7 @@
 """Reading the conversation: the text around your cursor (the chat above the box you're typing
 in, the document you're writing), read when you start a dictation. A cloud AI uses it to fix
 words that don't fit the conversation ("an AI riding them" → "writing") and to spell names the
-way they're written on screen; the speech model listens out for those names too.
+way they're written on screen.
 
 It's read through macOS Accessibility, the permission Foni already has for typing. Never from
 password fields or password managers, anything that looks like a key or password is blanked
@@ -9,8 +9,6 @@ out, and nothing is kept once the dictation is typed. Menu → AI clean-up → R
 conversation around your cursor turns it off."""
 import re
 import time
-
-from .learning import COMMON
 
 MAX_CHARS = 1500      # of the conversation above the box
 SHORT, MAX_SHORT = 25, 300  # bits of text shorter than SHORT: at most MAX_SHORT characters
@@ -208,26 +206,3 @@ def _texts_backwards(ax, el, deadline, nodes):
             yield info["AXValue"].strip()      # a whole text area: don't read it twice
             continue
         stack.extend(kids)                     # popped last-first: reading backwards
-
-
-# ---------------------------------------------------------------- names on screen
-
-WORD_RE = re.compile(r"[^\W\d_][\w'’.-]*[^\W_]|[^\W\d_]")
-
-
-def names_in(text, known=(), limit=15):
-    """Names and brand words on screen ("Aoife", "TikTok", "iCloud") for the speech model to
-    listen out for: capitalized mid-sentence or mixed-case, 4+ letters, not everyday words."""
-    known_l = {k.lower() for k in known}
-    seen = {}
-    for m in WORD_RE.finditer(text or ""):
-        w = m.group(0).strip(".'’-")
-        if len(w) < 4 or w.lower() in COMMON or w.lower() in known_l or "[" in w:
-            continue
-        mixed = any(c.isupper() for c in w[1:]) and any(c.islower() for c in w)
-        start = text[:m.start()].rstrip(" \t")
-        sentence_start = not start or start[-1] in ".!?:\n\"“-–—]"
-        speaker = text[m.end():m.end() + 1] == ":"  # "Aoife: see you there" in a chat
-        if mixed or (w[0].isupper() and not w.isupper() and (speaker or not sentence_start)):
-            seen[w] = seen.get(w, 0) + 1
-    return sorted(seen, key=lambda w: -seen[w])[:limit]

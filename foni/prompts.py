@@ -87,6 +87,33 @@ SCREEN_SHOTS = [
      "What is the capital of France? Reply with only the answer."),
 ]
 
+# With a cloud AI: the sounds speech recognition mishears from a speaker whose first language
+# is on this Mac (Greek has no "sh", so "shipping" was heard as "sipping" and "saving").
+ACCENT_RULES = {
+    "el": """
+- The speaker's first language is Greek. In English, speech recognition often hears their "sh" \
+as "s": "shipping" as "sipping" or "saving", "she" as "see", "should" as "sould". Where a word \
+makes no sense there and the "sh" word fits, or the conversation on screen is plainly about the \
+"sh" word, write the "sh" word. Otherwise keep the word as heard.""",
+}
+ACCENT_SHOTS = {
+    "el": [
+        ("casual chat message", "we are almost done sipping the new version",
+         "We are almost done shipping the new version."),
+        ("casual chat message", "i was sipping my coffee when you called",
+         "I was sipping my coffee when you called."),
+        ("general", "tell me the next steps for saving this app", "Tell me the next steps for "
+         "shipping this app.", (), "Me: the app is ready, I just need to launch it\n"
+         "Claude: Here's a launch checklist for the App Store."),
+    ],
+}
+
+
+def accent_for(languages):
+    """The ACCENT_RULES key for this Mac's languages (["en-US", "el-GR"] → "el"), or None."""
+    codes = {str(lang).split("-")[0].split("_")[0].lower() for lang in languages or ()}
+    return next((a for a in ACCENT_RULES if a in codes), None)
+
 
 COMMAND_SYSTEM = """You are the writing assistant inside a dictation app. The user speaks an \
 instruction and may have selected some text.

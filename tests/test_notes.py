@@ -63,7 +63,7 @@ def foni(monkeypatch, tmp_path):
         muter=types.SimpleNamespace(restore=lambda: None, mute=lambda **k: muted.append(1)),
         recorder=types.SimpleNamespace(wedged=False, start=lambda: None,
                                        stop=lambda: talking(90)),
-        _hear=lambda audio, ahead=None, names=(): "so the launch is on friday and you will post the video",
+        _hear=lambda audio, ahead=None: "so the launch is on friday and you will post the video",
         _get_ai=lambda: types.SimpleNamespace(notes=lambda t: "# Launch on Friday\n## Key points\n- Launch is Friday."))
     for m in ("_on_hotkey", "_finish", "_stop_recording", "_write_notes", "toggle_notes"):
         setattr(app, m, getattr(Foni, m).__get__(app))
@@ -108,7 +108,7 @@ def test_the_menu_starts_and_stops_it(foni):
 
 def test_unknown_word_markers_are_left_out_of_the_transcript(foni):
     app, _, _, folder = foni
-    app._hear = lambda audio, ahead=None, names=(): "we film<unk> on  thursday"
+    app._hear = lambda audio, ahead=None: "we film<unk> on  thursday"
     app._on_hotkey("notes_start", 1.0)
     app._on_hotkey("notes_stop", 5.0)
     audio, _, _, ahead, notes, _ = app.jobs.get_nowait()

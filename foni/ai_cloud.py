@@ -7,6 +7,7 @@ import time
 from datetime import date
 from .ai_local import AIEditor
 from .config import SPEND_PATH
+from .prompts import accent_for
 
 
 CLAUDE_KEY = "Foni Claude API key"          # Keychain entries holding your keys
@@ -141,6 +142,16 @@ class ClaudeSpend:
         return s
 
 
+def mac_accent():
+    """Which sounds speech recognition mishears from you, going by this Mac's languages
+    (Greek on the list: "sh" heard as "s"); see prompts.ACCENT_RULES. None if it can't tell."""
+    try:
+        from Foundation import NSLocale
+        return accent_for(NSLocale.preferredLanguages())
+    except Exception:
+        return None
+
+
 class CloudEditor:
     """AI editing with Claude Haiku: smarter than the local model, fluent in Greek, and uses no
     RAM on your Mac. Only text is sent (the dictation, and with "Read the conversation" on, the
@@ -153,6 +164,7 @@ class CloudEditor:
         self.client = anthropic.Anthropic(api_key=api_key, timeout=8.0, max_retries=1)
         self.model, self.fallback, self.meter = model, fallback, meter
         self.broken = None  # set when the key itself is rejected, so we stop trying it
+        self.accent = mac_accent()
 
     def _record(self, r, edit=True):
         if self.meter is not None and getattr(r, "usage", None) is not None:
@@ -161,7 +173,8 @@ class CloudEditor:
             print(f"[spend] {u.input_tokens} in / {u.output_tokens} out tokens = {fmt_usd(usd)}")
 
     def _ask(self, kind, user, max_tokens, timeout=None):
-        msgs = AIEditor._messages(kind, user)  # same instructions and examples as the local model
+        # same instructions and examples as the local model
+        msgs = AIEditor._messages(kind, user, self.accent)
         client = self.client.with_options(timeout=timeout) if timeout else self.client
         r = client.messages.create(
             model=self.model, max_tokens=max_tokens,
@@ -247,6 +260,7 @@ class OpenAIEditor:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model, self.key, self.fallback = model, api_key, fallback
         self.broken = None
+        self.accent = mac_accent()
         self.dropped = set()  # parameters this service rejected (some models refuse temperature)
 
     def _post(self, body):
@@ -284,7 +298,7 @@ class OpenAIEditor:
         if not self.broken:
             t = time.time()
             try:
-                out = self._complete(AIEditor._messages(kind, user), max_tokens)
+                out = self._complete(AIEditor._messages(kind, user, self.accent), max_tokens)
                 print(f"[cloud] {self.model} edited in {time.time() - t:.2f}s")
                 return out
             except RuntimeError as e:

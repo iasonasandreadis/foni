@@ -2,6 +2,8 @@
 import time
 from .models import model_path
 from .prompts import (
+    ACCENT_RULES,
+    ACCENT_SHOTS,
     CLEAN_SHOTS,
     CLEAN_SYSTEM,
     COMMAND_SHOTS,
@@ -42,7 +44,8 @@ class AIEditor:
         print(f"[model] AI editor ready in {time.time() - t:.1f}s")
 
     @staticmethod
-    def _messages(kind, user):
+    def _messages(kind, user, accent=None):
+        """`accent` (cloud AIs only): ACCENT_RULES key for sounds misheard from this speaker."""
         if kind.startswith("clean"):  # clean, clean_hints, and either + "_screen"
             system, shots = ((HINTS_SYSTEM, HINTS_SHOTS) if "hints" in kind
                              else (CLEAN_SYSTEM, CLEAN_SHOTS))
@@ -50,6 +53,11 @@ class AIEditor:
                 system = system.replace("\n- Output only the cleaned text.",
                                         SCREEN_RULE + "\n- Output only the cleaned text.")
                 shots = shots + SCREEN_SHOTS
+            if accent in ACCENT_RULES:
+                system = system.replace("\n- Output only the cleaned text.",
+                                        ACCENT_RULES[accent] + "\n- Output only the cleaned text.")
+                shots = shots + [s for s in ACCENT_SHOTS[accent]
+                                 if len(s) < 5 or kind.endswith("_screen")]
             msgs = [{"role": "system", "content": system}]
             for style, raw, out, *extra in shots:
                 corr, screen = (list(extra) + [(), None])[:2]

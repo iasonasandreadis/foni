@@ -28,6 +28,10 @@ RESTATED_RE = re.compile(
     r"\b((?:[\w'’-]+\s+){0,3}[\w'’-]+)[,.;]?\s+(?:oh,?\s+)?(?:i meant|i mean|no wait|sorry)[,.;:]?\s+"
     r"(\1)\b", re.IGNORECASE)
 COUNTED_LIST_RE = re.compile(r"\bone\b.*\btwo\b.*\bthree\b", re.IGNORECASE | re.DOTALL)
+# A question asked by way of "tell me / ask them / let me know": the AI may write it without "?"
+ASKS_RE = re.compile(
+    r"\b(?:tell|ask|show|explain(?: to)?|let)(?:\s+(?:me|us|him|her|them|you))?(?:\s+know)?[,:]?\s+"
+    r"(?:how|what|why|when|where|who|which|whether|if)\b", re.IGNORECASE)
 
 APP_STYLES = [
     (("Messages", "WhatsApp", "Telegram", "Signal", "Slack", "Discord", "Messenger",
@@ -132,7 +136,9 @@ def plausible_edit(src, out):
         return False
     if re.match(r"(?i)(here is|here's|sure|certainly|i'm sorry|as an ai)\b", out):
         return False
-    if out.count("?") < src.count("?"):  # never lose a question
+    # never lose a question; but "tell me, how does it work?" may become "tell me how it works"
+    asked = re.findall(r"[^.?!]*\?", src)
+    if out.count("?") < len(asked) - sum(bool(ASKS_RE.search(q)) for q in asked):
         return False
 
     def foreign(s):
@@ -162,12 +168,22 @@ def faithful_edit(src, out, allowed=(), nearby=""):
     sm = difflib.SequenceMatcher(None, src_w, out_w, autojunk=False)
     blocks = sm.get_matching_blocks()
     kept_in_order = sum(b.size for b in blocks)
+    matched = {b.b + i for b in blocks for i in range(b.size)}
+    new = [w for i, w in enumerate(out_w) if i not in matched]
+    # "she" for "see", "shipping" for "sipping": the same word, its "sh" heard as "s"
+    # (prompts.ACCENT_RULES)
+    said = {_sh_as_s(w) for w in src_w}
+    sh_fixes = [w for w in new if "sh" in w and _sh_as_s(w) in said]
+    kept_in_order += len(sh_fixes)
     if nearby:
-        matched = {b.b + i for b in blocks for i in range(b.size)}
         near = set(_plain_words(nearby))
-        from_screen = sum(1 for i, w in enumerate(out_w) if i not in matched and w in near)
+        from_screen = sum(1 for w in new if w in near and w not in sh_fixes)
         kept_in_order += min(from_screen, max(2, len(src_w) // 5))
     return kept_in_order >= 0.85 * len(out_w)
+
+
+def _sh_as_s(word):
+    return re.sub(r"(.)\1+", r"\1", word.replace("sh", "s"))
 
 
 def apply_phrases(text, mapping):

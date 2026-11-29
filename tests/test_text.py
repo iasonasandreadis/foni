@@ -190,3 +190,19 @@ def test_old_rewrites_are_forgotten_and_one_off_fixes_wait(tmp_path, monkeypatch
     assert [h for h, _, _ in d.hints_for(text)] == ["rabbits"]      # RAM: an acronym, used at once
     d.add("martown", "markdown")                                     # fixed a second time
     assert sorted(h for h, _, _ in d.hints_for(text)) == ["martown", "rabbits"]
+
+
+def test_a_question_asked_with_tell_me_may_lose_its_question_mark():
+    # a 71 s dictation's clean-up was thrown away for this, and the raw text typed instead
+    src = "then tell me, how does the how do the folders work? can a user put them there himself?"
+    assert plausible_edit(src, "Then tell me how the folders work. Can a user put them there himself?")
+    assert not plausible_edit("tell me how it works. are you coming?",
+                              "Tell me how it works. You are coming.")   # a real question lost
+
+
+def test_sh_heard_as_s_may_be_fixed():
+    # with a Greek accent "she" was heard as "see": Claude fixed it, the safety check threw it away
+    assert faithful_edit("see said see would be late so start without her",
+                         "She said she would be late, so start without her.")
+    assert faithful_edit("you sould check the logs", "You should check the logs.")
+    assert not faithful_edit("see you at the shop on monday", "She showed her the shed on Monday.")

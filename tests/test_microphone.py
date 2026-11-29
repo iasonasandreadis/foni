@@ -82,3 +82,58 @@ def test_foni_unmutes_and_restarts_after_a_frozen_microphone(mic, monkeypatch):
     rec.start()
     Foni._stop_recording(app, "idle")
     assert app.state == "idle" and restored and app.restart_when_idle
+
+
+def test_finds_the_microphone_again_when_the_list_is_out_of_date(monkeypatch, capsys):
+    # 29 Nov: Foni started right after a restart; every dictation then failed with "Internal
+    # PortAudio error" until Foni was restarted by hand
+    state = {"fresh": False, "opened": []}
+
+    class Stream(FakeStream):
+        def __init__(self, callback, device=None, **kw):
+            super().__init__(callback)
+            self.device = device
+
+        def start(self):
+            if not state["fresh"]:
+                raise RuntimeError("Error starting stream: Internal PortAudio error [PaErrorCode -9986]")
+            state["opened"].append(self.device)
+            super().start()
+
+    fake = types.SimpleNamespace(InputStream=Stream, _terminate=lambda: None,
+                                 _initialize=lambda: state.update(fresh=True),
+                                 query_devices=lambda: [], default=types.SimpleNamespace(device=(0, 1)))
+    monkeypatch.setattr(audio, "sd", fake)
+    rec = audio.Recorder()
+    rec.start()
+    assert state["opened"] == [None]           # the Mac's default microphone, found again
+    assert "working again" in capsys.readouterr().out
+    assert len(rec.stop()) > 0
+
+
+def test_uses_the_macs_own_microphone_when_the_default_one_is_gone(monkeypatch):
+    devices = [{"name": "Jay's iPhone Microphone", "max_input_channels": 1},
+               {"name": "Studio Display Microphone", "max_input_channels": 1},
+               {"name": "MacBook Air Speakers", "max_input_channels": 0},
+               {"name": "MacBook Air Microphone", "max_input_channels": 1}]
+    opened = []
+
+    class Stream(FakeStream):
+        def __init__(self, callback, device=None, **kw):
+            super().__init__(callback)
+            self.device = device
+
+        def start(self):
+            if self.device in (None, 0):           # the default (the iPhone) won't open
+                raise RuntimeError("Unspecified Audio Hardware Error")
+            opened.append(devices[self.device]["name"])
+            super().start()
+
+    monkeypatch.setattr(audio, "sd", types.SimpleNamespace(
+        InputStream=Stream, _terminate=lambda: None, _initialize=lambda: None,
+        query_devices=lambda: devices, default=types.SimpleNamespace(device=(1, 2))))
+    assert [n for _, n in audio.other_microphones()] == [
+        "MacBook Air Microphone", "Jay's iPhone Microphone"]   # default (1) left out, iPhone last
+    rec = audio.Recorder()
+    rec.start()
+    assert opened == ["MacBook Air Microphone"]

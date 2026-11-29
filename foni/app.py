@@ -76,7 +76,7 @@ from .pills import PILL_STYLES, STYLE_ACCENTS
 from .setup_window import SetupWindow
 from . import updates
 from .speakers import SpeakerMuter
-from .speech import PIECE, Transcriber, join_pieces, split_at_pauses
+from .speech import AHEAD, Transcriber, join_pieces, split_at_pauses
 from .system import (
     element_text,
     focused_element,
@@ -1273,10 +1273,10 @@ class Foni(rumps.App):
 
     def _read_context(self, press_id):
         """As you start talking, read the conversation around your cursor (in the background:
-        it takes about 0.02-0.2 s), for the speech model (names) and a cloud AI (the text)."""
+        it takes about 0.02-0.2 s), for a cloud AI."""
         if not self.cfg.get("read_context", True):
             return
-        ctx = {"press": press_id, "ready": threading.Event(), "screen": "", "names": ()}
+        ctx = {"press": press_id, "ready": threading.Event(), "screen": ""}
         self.context = ctx
 
         def read():
@@ -1284,9 +1284,8 @@ class Foni(rumps.App):
                 got = screen_context.read()
                 if got and got["screen"]:
                     ctx["screen"] = got["screen"]
-                    ctx["names"] = tuple(screen_context.names_in(got["screen"], self._your_words()))
                     print(f"[context] read {len(got['screen'])} characters around your cursor in "
-                          f"{got['app']} ({got['seconds']:.2f}s), {len(ctx['names'])} names")
+                          f"{got['app']} ({got['seconds']:.2f}s)")
             finally:
                 ctx["ready"].set()
         threading.Thread(target=read, daemon=True).start()
@@ -1408,39 +1407,38 @@ class Foni(rumps.App):
             if self.state == "working":
                 self.state = "idle"
 
-    def _your_words(self, extra=()):
-        """Names and terms to listen out for: your vocabulary (settings), the names Foni has
-        learned from your fixes, and `extra` (names on screen right now)."""
+    def _your_words(self):
+        """Names and terms to listen out for: your vocabulary (settings) and the names Foni has
+        learned from your fixes. Not names on screen: they set off a slow second listen on a
+        third of dictations, mostly for nothing ("Also" ~ "Aurelius"); a cloud AI sees the
+        screen and spells those names itself."""
         words = list(self.cfg.get("vocabulary") or [])
         words += [e["to"] for e in self.dictionary.entries.values()
                   if e.get("count", 0) >= 2 or looks_like_a_name(e.get("to", ""))]
-        words += list(extra)
         return tuple(dict.fromkeys(w for w in words if w and w.strip()))
 
     def _transcribe_ahead(self):
-        """While you talk (a long hands-free dictation), transcribe what you've said so far,
-        a piece at a time, cut where you paused; when you stop, only the last bit is left."""
+        """While you talk, transcribe what you've said so far, a few seconds at a time, cut
+        where you paused; when you stop, only the last few seconds are left."""
         if self.transcriber.engine != "parakeet":
             return
         if self.ahead["press"] != self.press_id:
             self.ahead = {"press": self.press_id, "done": 0, "texts": []}
         ahead, rate = self.ahead, SAMPLE_RATE
-        if self.recorder.seconds() - ahead["done"] / rate < PIECE * 1.5:
-            return  # keep at least half a piece for the end
+        if self.recorder.seconds() - ahead["done"] / rate < AHEAD + 2:
+            return  # keep a couple of seconds for the end
         rest = self.recorder.audio_so_far()[ahead["done"]:]
-        piece = split_at_pauses(rest, PIECE, PIECE // 2)[0]
-        ctx = getattr(self, "context", {}) or {}
-        names = ctx.get("names", ()) if ctx.get("press") == self.press_id else ()
-        text = self.transcriber.transcribe(piece, self._your_words(names))
+        piece = split_at_pauses(rest, AHEAD, AHEAD // 2)[0]
+        text = self.transcriber.transcribe(piece, self._your_words())
         if self.ahead is ahead:
             ahead["texts"].append(text)
             ahead["done"] += len(piece)
             self.last_heard = time.time()
             print(f"[asr] transcribed {len(piece) / rate:.0f}s while you were talking")
 
-    def _hear(self, audio, ahead=None, names=()):
+    def _hear(self, audio, ahead=None):
         """Speech -> text, using what was already transcribed while you talked."""
-        vocab = self._your_words(names)
+        vocab = self._your_words()
         self.last_heard = time.time()
         if not ahead or not ahead["done"]:
             return self.transcriber.transcribe(audio, vocab)
@@ -1489,7 +1487,7 @@ class Foni(rumps.App):
             selected, saved = grab_selection()
         ctx = None if command else self._context_for(ctx)
         t0 = time.time()
-        raw = self._hear(audio, ahead, ctx["names"] if ctx else ())
+        raw = self._hear(audio, ahead)
         t1 = time.time()
         if command:
             editor = self._get_ai()

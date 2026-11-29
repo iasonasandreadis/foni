@@ -40,10 +40,38 @@ class Recorder:
         self.chunks = []
         self.flowing.clear()
         self.levels.extend([0.0] * BARS)
+        try:
+            self._open(None)
+        except Exception as e:
+            # The list of microphones is read once, when Foni starts. Started right after a
+            # restart, or after an iPhone or headphones came or went, it can point at a
+            # microphone that's gone, and every dictation failed until Foni was restarted. So:
+            # read the list again and use the Mac's default, or any microphone that works.
+            print(f"[mic] {e}; looking for the microphones again")
+            sd._terminate()
+            sd._initialize()
+            for device, name in [(None, "")] + other_microphones():
+                try:
+                    self._open(device)
+                    print(f"[mic] working again{f': using {name}' if name else ''}")
+                    return
+                except Exception as err:
+                    e = err
+            raise e
+
+    def _open(self, device):
         self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                                     blocksize=BLOCK, callback=self._callback)
+                                     blocksize=BLOCK, callback=self._callback, device=device)
         self.started = time.monotonic()
-        self.stream.start()
+        try:
+            self.stream.start()
+        except Exception:
+            stream, self.stream = self.stream, None
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
 
     def seconds(self):
         return len(self.chunks) * BLOCK / SAMPLE_RATE
@@ -75,6 +103,20 @@ class Recorder:
         if not chunks:
             return np.zeros(0, dtype=np.float32)
         return np.concatenate(chunks)[:, 0]
+
+
+def other_microphones():
+    """[(index, name)] of the microphones besides the default: the Mac's own first, an iPhone
+    last (it only works while the phone is close by and awake)."""
+    try:
+        devices = sd.query_devices()
+        default = sd.default.device[0]
+    except Exception:
+        return []
+    mics = [(i, d["name"]) for i, d in enumerate(devices)
+            if d["max_input_channels"] > 0 and i != default]
+    return sorted(mics, key=lambda m: ("iphone" in m[1].lower(),
+                                       not any(w in m[1] for w in ("MacBook", "Built-in", "Mac "))))
 
 
 def has_speech(audio):

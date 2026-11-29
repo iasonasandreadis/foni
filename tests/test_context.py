@@ -73,12 +73,6 @@ def test_never_reads_password_fields_password_managers_or_non_text_boxes():
     assert context.read(FakeAX(None, Node("AXButton"))) is None
 
 
-def test_names_on_screen_for_the_speech_model():
-    text = "Shopping list for Friday\nMilk, eggs, and the TikTok ring light for Aoife. iCloud is full."
-    assert context.names_in(text) == ["Friday", "TikTok", "Aoife", "iCloud"]
-    assert context.names_in(text, known=("TikTok",)) == ["Friday", "Aoife", "iCloud"]
-
-
 class FakeEditor:
     def __init__(self, reply):
         self.reply, self.calls = reply, []
@@ -133,9 +127,21 @@ def test_foni_reads_as_you_start_and_uses_it_at_the_end(monkeypatch):
         setattr(app, m, getattr(Foni, m).__get__(app))
     app._read_context(7)
     ctx = app._context_for(app.context)
-    assert ctx["screen"] == "Aoife: see you at Baseten" and set(ctx["names"]) == {"Aoife", "Baseten"}
-    assert app._your_words(ctx["names"])[-2:] == ctx["names"]
+    assert ctx["screen"] == "Aoife: see you at Baseten"
+    # names on screen are for Claude, not the speech model: they set off slow re-listens
+    assert "Aoife" not in app._your_words()
     app.cfg["read_context"] = False                               # menu → turned off
     app.context = {"press": None}
     app._read_context(8)
     assert app.context == {"press": None}
+
+
+def test_claude_is_told_about_a_greek_accent_on_a_greek_mac():
+    from foni.prompts import accent_for
+    assert accent_for(["en-US", "el-GR"]) == "el" and accent_for(["en-GB", "fr-FR"]) is None
+    with_screen = AIEditor._messages("clean_screen", "x", "el")
+    assert "first language is Greek" in with_screen[0]["content"]
+    assert any("shipping this app" in m["content"] for m in with_screen)
+    plain = AIEditor._messages("clean", "x", "el")
+    assert not any("<screen>" in m["content"] for m in plain[1:-1])   # no screen examples without one
+    assert "Greek" not in AIEditor._messages("clean", "x")[0]["content"]  # the Mac model: never

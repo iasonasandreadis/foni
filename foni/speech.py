@@ -1,5 +1,6 @@
 """Speech to text, on this Mac (Parakeet, or Whisper) with MLX on the Apple GPU."""
 import difflib
+import math
 import re
 import numpy as np
 import time
@@ -29,9 +30,15 @@ def split_at_pauses(audio, longest=90, shortest=45):
 
 # ---------------------------------------------------------------- your words
 
+NUMBERS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+           "fourteen fifteen sixteen seventeen eighteen nineteen twenty").split()
+
+
 def _spelled_as_heard(s):
-    """Spelling evened out by sound: "phony" and "Foni" both become "foni"."""
-    s = s.lower()
+    """Spelling evened out by sound: "phony" and "Foni" both become "foni", "base 10" and
+    "Baseten" both "baseten"."""
+    s = re.sub(r"\d+", lambda m: NUMBERS[int(m.group(0))] if int(m.group(0)) <= 20 else m.group(0),
+               s.lower())
     for a, b in (("ph", "f"), ("gh", ""), ("ck", "k"), ("qu", "kw"), ("x", "ks"), ("c", "k"),
                  ("q", "k"), ("z", "s"), ("y", "i")):
         s = s.replace(a, b)
@@ -82,6 +89,7 @@ def _text(tokens):
 
 
 PIECE = 30  # seconds: longer dictations are transcribed in pieces cut where you paused
+AHEAD = 10  # seconds: while you talk, what you've said so far is transcribed in pieces of 5-10 s
 
 
 def join_pieces(texts):
@@ -97,6 +105,86 @@ def join_pieces(texts):
                 and first[:1].isupper() and first[1:].islower():
             t = first.lower() + t[len(first):]
         out = f"{out} {t}" if out else t
+    return out
+
+
+RELISTEN_PAD = 1.0  # seconds either side of a doubtful word that are listened to again with it
+
+
+def _words(tokens):
+    """[[word as written, start, end]] from the speech model's tokens (pieces of words; a new
+    word starts with a space). Times are in seconds."""
+    words = []
+    for t in tokens:
+        if t.text.startswith(" ") or not words:
+            words.append([t.text.strip(), t.start, t.end])
+        else:
+            words[-1][0] += t.text
+            words[-1][2] = max(words[-1][2], t.end)
+    return [w for w in words if w[0]]
+
+
+def _find(words, chunk):
+    """[(first, last)] word indexes of each place `chunk` (as sounds_like_your_words wrote it,
+    without punctuation) appears."""
+    flat = [(part, i) for i, w in enumerate(words) for part in re.findall(r"[\w'-]+", w[0])]
+    want, found = chunk.split(), []
+    for k in range(len(flat) - len(want) + 1):
+        if [p for p, _ in flat[k:k + len(want)]] == want:
+            found.append((flat[k][1], flat[k + len(want) - 1][1]))
+    return found
+
+
+def _windows(words, spans, pad=RELISTEN_PAD):
+    """The doubtful spans widened by `pad` seconds to whole words, overlapping ones merged."""
+    out = []
+    for first, last in sorted(set(spans)):
+        lo, hi = first, last
+        while lo > 0 and words[lo - 1][1] >= words[first][1] - pad:
+            lo -= 1
+        while hi + 1 < len(words) and words[hi + 1][2] <= words[last][2] + pad:
+            hi += 1
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _core(w):
+    return re.sub(r"^[^\w'-]+|[^\w'-]+$", "", w)
+
+
+def _with_ending(word, like):
+    """`word` with the punctuation `like` ended with ("Foni" like "phony." → "Foni.")."""
+    return _core(word) + re.search(r"[^\w'-]*$", like).group(0)
+
+
+def _merge(old, new, vocab):
+    """`old` words, with only the changes from listening again that bring in one of your words
+    ("phony." → "Foni.", "B-roll" → "b-roll"): the rest stays exactly as first heard."""
+    spelled = {w for v in vocab for w in v.split()}  # "Claude Code" → "Claude", "Code"
+    heard = [_core(w).lower() for w in new]
+    yours_at = set()  # where your words are in what was heard again
+    for v in vocab:
+        vw = v.lower().split()
+        for k in range(len(heard) - len(vw) + 1):
+            if heard[k:k + len(vw)] == vw:
+                yours_at.update(range(k, k + len(vw)))
+    out = []
+    ops = difflib.SequenceMatcher(None, [_core(w).lower() for w in old], heard,
+                                  autojunk=False).get_opcodes()
+    for op, a0, a1, b0, b1 in ops:
+        if op == "equal":  # the same word, perhaps written your way now
+            out += [_with_ending(n, o) if _core(n) in spelled and _core(o) not in spelled else o
+                    for o, n in zip(old[a0:a1], new[b0:b1])]
+            continue
+        took = new[b0:b1]
+        if (a0 == a1 or abs((a1 - a0) - (b1 - b0)) > 2
+                or not yours_at.intersection(range(b0, b1))):
+            out += old[a0:a1]  # not about your words, or words went missing: keep what was heard
+            continue
+        out += took[:-1] + [_with_ending(took[-1], old[a1 - 1])] if took else []
     return out
 
 
@@ -145,24 +233,66 @@ class Transcriber:
 
     def piece(self, audio, vocab=()):
         """Up to PIECE seconds of speech -> text. The fast way first; if something sounds like one
-        of your words but isn't written like it, listen to this piece again favouring your words
+        of your words but isn't written like it, listen to that part again favouring your words
         (the audio analysis is reused, so only the last step is repeated)."""
         from parakeet_mlx.parakeet import DecodingConfig
         mx = self.mx
         mel = self.get_logmel(mx.array(audio, dtype=mx.float32), self.model.preprocessor_config)
         features, lengths = self.model.encoder(mel if mel.ndim == 3 else mx.expand_dims(mel, 0))
         mx.eval(features, lengths)
-        text = _text(self._decode(features, lengths, DecodingConfig()))
+        tokens = self._decode(features, lengths, DecodingConfig())
+        text = _text(tokens)
         near = sounds_like_your_words(text, vocab)
         if near:
-            again = _text(self._decode(features, lengths, self._booster(vocab)))
+            t = time.time()
+            again, seconds = self._listen_again(features, tokens, near, vocab)
             print(f"[asr] sounded like your words ({', '.join(f'{a} ~ {b}' for a, b in near)}); "
-                  f"listened again: {'changed' if again != text else 'kept as heard'}")
+                  f"listened again to {seconds:.1f}s of it in {time.time() - t:.2f}s: "
+                  f"{'changed' if again != text else 'kept as heard'}")
             text = again
         return text
 
-    def _decode(self, features, lengths, config):
-        result, _ = self.model.decode(features, lengths, config=config)
+    def _listen_again(self, features, tokens, near, vocab):
+        """Listen again to just the few seconds around each word that sounded like one of yours,
+        favouring your words. (Listening again to a whole 30 s piece took 1.5-5 s; 4 s of it take
+        about 0.2 s.) Only changes that bring in one of your words are kept, so nothing else that
+        was heard changes. Returns the text and how many seconds were listened to again."""
+        mx, ratio, frames = self.mx, self.model.time_ratio, features.shape[1]
+        words = _words(tokens)
+        spans = [span for chunk, _ in near for span in _find(words, chunk)]
+        windows = _windows(words, spans) if spans else []
+        if not windows or sum(words[hi][2] - words[lo][1] for lo, hi in windows) > 0.6 * frames * ratio:
+            windows = [(0, len(words) - 1)]  # most of it anyway: once, all of it
+        texts = [w[0] for w in words]
+        out, at, seconds = [], 0, 0.0
+        for lo, hi in windows:
+            # cut halfway between words, so no word is cut in two
+            t0 = (words[lo - 1][2] + words[lo][1]) / 2 if lo > 0 else 0.0
+            t1 = (words[hi][2] + words[hi + 1][1]) / 2 if hi + 1 < len(words) else frames * ratio
+            f0, f1 = max(0, int(t0 / ratio)), min(frames, math.ceil(t1 / ratio))
+            heard = self._decode(features[:, f0:f1], mx.array([f1 - f0]), self._booster(vocab),
+                                 *self._state_before([t for t in tokens if t.start < t0]))
+            out += texts[at:lo] + _merge(texts[lo:hi + 1], [w[0] for w in _words(heard)], vocab)
+            at, seconds = hi + 1, seconds + (f1 - f0) * ratio
+        return " ".join(out + texts[at:]), seconds
+
+    def _state_before(self, tokens, recent=24):
+        """What the speech model remembers of the words just before a slice (`tokens`: those heard
+        before it). Started fresh in the middle of a sentence, it skipped the first few words as
+        if waiting for a new sentence; given the words before, it hears the whole slice."""
+        if not tokens:
+            return None, None
+        _, state = self.model.decoder(None, None)
+        for t in tokens[-recent:-1]:
+            _, state = self.model.decoder(self.mx.array([[t.id]]), state)
+        return tokens[-1].id, state
+
+    def _decode(self, features, lengths, config, last_token=None, state=None):
+        if last_token is None:
+            result, _ = self.model.decode(features, lengths, config=config)
+        else:
+            result, _ = self.model.decode(features, lengths, [last_token], [(*state, None)],
+                                          config=config)
         return result[0]
 
     def _booster(self, vocab):
