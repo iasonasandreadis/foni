@@ -134,6 +134,10 @@ def plausible_edit(src, out):
     sw, ow = len(src.split()), len(out.split())
     if ow > sw * 1.3 + 8 or ow < sw * 0.35:
         return False
+    # cut off at a length limit: a 7-minute dictation lost its last minute this way
+    said, wrote = _plain_words(src), _plain_words(out)
+    if len(said) >= 40 and len(set(said[-10:]) & set(wrote[-15:])) < 2:
+        return False
     if re.match(r"(?i)(here is|here's|sure|certainly|i'm sorry|as an ai)\b", out):
         return False
     # never lose a question; but "tell me, how does it work?" may become "tell me how it works"

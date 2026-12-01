@@ -25,7 +25,7 @@ Website: [jayandreadis.com/foni](https://jayandreadis.com/foni) · Download: [la
 - **Learns your words.** Fix a misheard name or term right after dictating (for example "rabbits" → "RAM") and Foni remembers it: acronyms and names after one fix, other words after two. Edits that change your wording ("but" → "so") are never learned.
 - **Hears your names right.** Add names and terms to `"vocabulary"` in the settings file. When something sounds like one of them but wasn't written like it ("phony" for Foni, "test flight" for TestFlight), Foni listens again to just those few seconds, favouring your words. On 72 test recordings in the Mac's six English-accent voices, this cut word errors from 5.7% to 2.4%.
 - **Conversation notes.** Menu → **Start conversation notes** listens to a conversation in the room, or a call on your speakers, until you tap your hotkey or choose **Stop and write notes**. The AI then writes a title, the key points and any to-dos, saved with the full transcript in Documents → Foni Notes. Your sound isn't muted while it listens. It doesn't tell speakers apart, and with headphones it only hears you. Let people know you're recording.
-- **Long dictations finish fast.** Foni transcribes while you talk, a few seconds at a time, so whether you talked for 15 seconds or two minutes, only the last few seconds are left when you stop.
+- **Long dictations finish fast.** Foni transcribes while you talk, a few seconds at a time, so whether you talked for 15 seconds or two minutes, only the last few seconds are left when you stop. Very long ones are cleaned up in parts, all at once, so nothing gets cut off.
 - **Knows a Greek accent.** If Greek is one of your Mac's languages, the cloud AI knows the speech model often hears your "sh" as "s", so "sipping the new version" becomes "shipping" while "sipping my coffee" stays.
 - **Always types.** When macOS can't confirm there's a text box, Foni types anyway and also shows a Copy button, so nothing you said is lost.
 - **Mutes your Mac while you talk.** A FaceTime call, a video or music playing doesn't get typed too. Your sound comes back the moment you let go.
@@ -34,7 +34,7 @@ Website: [jayandreadis.com/foni](https://jayandreadis.com/foni) · Download: [la
 
 ## Install
 
-1. Download [Foni.dmg](https://github.com/iasonasandreadis/foni/releases/latest/download/Foni.dmg) (233 MB), open it, and drag **Foni** to **Applications**.
+1. Download [Foni.dmg](https://github.com/iasonasandreadis/foni/releases/latest/download/Foni.dmg) (235 MB), open it, and drag **Foni** to **Applications**.
 2. Open Foni. macOS says it can't check the app, because Foni isn't signed with a paid Apple developer account. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Foni.
 3. Foni opens a setup window with a live checklist. Allow the three permissions: **Microphone** lets it hear you, **Input Monitoring** lets it notice the key, and **Accessibility** lets it type for you (on macOS 27 this one is called **Device Control and Data Access**). If a switch is on but the checklist still shows ✗, click **Reset permissions** in that window.
 4. The first time, Foni downloads its speech model (about 2.5 GB). The menu bar shows the progress.

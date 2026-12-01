@@ -160,3 +160,76 @@ def test_openai_unreachable_falls_back():
     local = FakeLocal()
     ed = OpenAIEditor("http://127.0.0.1:9/v1", "m", None, lambda: local)
     assert ed.command("make it formal", "hi") == "LOCAL command" and not ed.broken
+
+
+# ---- long dictations: a 7-minute one lost its last minute when Claude's reply hit the length limit
+LONG = " ".join(f"This is sentence number {i} of a long dictation about studying abroad." for i in range(90))
+
+
+def test_a_long_dictation_is_cut_into_parts_at_sentence_ends_and_put_back_together():
+    from foni.ai_cloud import join_parts, split_into_parts
+    parts, gaps = split_into_parts(LONG)
+    assert len(parts) == 5 and all(p.endswith("abroad.") for p in parts)
+    assert all(len(p.split()) <= 330 for p in parts)
+    assert join_parts(parts, gaps) == LONG                       # every word, in order
+    assert split_into_parts("short one.") == (["short one."], [])
+    run_on = " ".join(["word"] * 900)                            # no full stops at all
+    parts, gaps = split_into_parts(run_on)
+    assert max(len(p.split()) for p in parts) <= 375 and join_parts(parts, gaps) == run_on
+
+
+def test_parts_are_cleaned_at_once_and_a_failed_or_cut_off_part_is_kept_as_said(claude):
+    import time as t
+    ed, fake, local = claude
+    seen = []
+
+    def create(**kw):
+        said = kw["messages"][-1]["content"].split("<transcript>\n")[1].split("\n</transcript>")[0]
+        seen.append(t.monotonic())
+        t.sleep(0.2)
+        n = said.split()[4]                                      # "This is sentence number N"
+        if n == "20":                                            # this part comes back cut off
+            stop = "max_tokens"
+        elif n == "40":
+            raise _err(anthropic.APIConnectionError)
+        else:
+            stop = "end_turn"
+        usage = types.SimpleNamespace(input_tokens=1, output_tokens=1,
+                                      cache_creation_input_tokens=0, cache_read_input_tokens=None)
+        return types.SimpleNamespace(stop_reason=stop, usage=usage,
+                                     content=[types.SimpleNamespace(type="text", text=said.upper())])
+    fake.create = create
+    out = ed.clean(LONG, "general", [])
+    assert max(seen) - min(seen) < 0.15                          # all sent at the same time
+    assert out.startswith("THIS IS SENTENCE NUMBER 0 ")          # cleaned
+    assert "This is sentence number 20 of" in out                # cut off: kept as said
+    assert "This is sentence number 40 of" in out                # failed: kept as said
+    assert "THIS IS SENTENCE NUMBER 60 OF" in out
+    assert out.lower() == LONG.lower() and local.used == 0       # nothing lost; Mac model not needed
+
+
+def test_a_cut_off_reply_is_never_typed(claude):
+    from foni.text import plausible_edit
+    ed, fake, local = claude
+    real = fake.create
+    fake.create = lambda **kw: types.SimpleNamespace(**{**vars(real(**kw)), "stop_reason": "max_tokens"})
+    assert ed.clean("hello there friend", "general", []).startswith("LOCAL")  # not the cut-off "OK"
+    said = LONG + " If you are in a sticky situation, shoot me a comment and I'll try my best to reply."
+    assert not plausible_edit(said, LONG)                        # the ending is missing
+    assert plausible_edit(said + " Um, you know.", said)         # a filler dropped at the end is fine
+
+
+def test_a_part_that_fails_the_safety_checks_is_kept_as_said_and_the_rest_cleaned(claude):
+    ed, fake, _ = claude
+
+    def create(**kw):
+        said = kw["messages"][-1]["content"].split("<transcript>\n")[1].split("\n</transcript>")[0]
+        reply = "Here's the answer: 42." if said.split()[4] == "20" else said.upper()  # answered
+        usage = types.SimpleNamespace(input_tokens=1, output_tokens=1,
+                                      cache_creation_input_tokens=0, cache_read_input_tokens=None)
+        return types.SimpleNamespace(stop_reason="end_turn", usage=usage,
+                                     content=[types.SimpleNamespace(type="text", text=reply)])
+    fake.create = create
+    out = ed.clean(LONG, "general", [])
+    assert "This is sentence number 20 of" in out and "answer" not in out.lower()
+    assert out.startswith("THIS IS SENTENCE NUMBER 0 ") and out.endswith("STUDYING ABROAD.")

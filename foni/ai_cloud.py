@@ -1,6 +1,7 @@
 """AI in the cloud, with your own account: Claude, or any OpenAI-style service."""
 import getpass
 import json
+import re
 import subprocess
 import threading
 import time
@@ -142,6 +143,81 @@ class ClaudeSpend:
         return s
 
 
+PART_WORDS = 250  # a long dictation is cleaned in parts of about this many words, all at once
+
+
+def split_into_parts(text, size=PART_WORDS):
+    """(parts, gaps): a long dictation cut at sentence ends into parts of about `size` words,
+    and what separated them. Sent as one request, a 7-minute dictation (about 1,100 words) hit
+    the reply-length limit and its end was never typed; in parts sent all at once, each is short
+    and the whole takes about as long as one part."""
+    if len(text.split()) <= size * 1.2:
+        return [text], []
+    bits = re.split(r"(?<=[.!?])(\s+)", text)  # sentence, gap, sentence, gap, ...
+    pairs = []
+    for i in range(0, len(bits), 2):
+        sentence, gap = bits[i], bits[i + 1] if i + 1 < len(bits) else ""
+        words = sentence.split()
+        while len(words) > size * 1.5:  # no full stops for a long while: cut between words
+            pairs.append((" ".join(words[:size]), " "))
+            words = words[size:]
+        pairs.append((" ".join(words) if len(words) != len(sentence.split()) else sentence, gap))
+    parts, gaps, cur, n = [], [], [], 0
+
+    def close():
+        return "".join(s + g for s, g in cur[:-1]) + cur[-1][0], cur[-1][1]
+    for sentence, gap in pairs:
+        w = len(sentence.split())
+        if cur and n + w > size:
+            part, end = close()
+            parts.append(part)
+            gaps.append(end)
+            cur, n = [], 0
+        cur.append((sentence, gap))
+        n += w
+    if cur:
+        part, _ = close()
+        if parts and n < size // 3:  # a short last bit goes with the part before it
+            parts[-1] += gaps.pop() + part
+        else:
+            parts.append(part)
+    return parts, gaps
+
+
+def join_parts(parts, gaps):
+    """The cleaned parts back together: a paragraph break where the AI wrote in paragraphs, a
+    new line where you said one, otherwise a space."""
+    out = parts[0]
+    for gap, part in zip(gaps, parts[1:]):
+        sep = "\n\n" if "\n\n" in out or "\n\n" in part else (gap if "\n" in gap else " ")
+        out = out.rstrip() + sep + part.lstrip()
+    return out
+
+
+def clean_in_parts(editor, parts, gaps, style, vocab, corrections, screen):
+    """Each part cleaned by `editor` at the same time, and checked on its own: a part that
+    fails, comes back cut off or doesn't pass the safety checks is typed as you said it, and
+    the rest keeps the AI's clean-up (one doubtful question mark used to throw away the
+    clean-up of a whole 7-minute dictation). Nothing is ever lost."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .text import faithful_edit, plausible_edit
+    kind = AIEditor.clean_kind(corrections, screen)
+
+    def one(part):
+        out = editor._run(kind, AIEditor._clean_input(style, vocab, part, corrections, screen),
+                          3 * len(part.split()) + 60, None)
+        if out and plausible_edit(part, out) and faithful_edit(part, out, vocab, screen or ""):
+            return out
+        if out:
+            print(f"[ai] one part of a long dictation kept as said: {out[:60]!r}…")
+        return part
+    t = time.time()
+    with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+        cleaned = list(pool.map(one, parts))
+    print(f"[cloud] long dictation: {len(parts)} parts cleaned at once in {time.time() - t:.2f}s")
+    return join_parts(cleaned, gaps)
+
+
 def mac_accent():
     """Which sounds speech recognition mishears from you, going by this Mac's languages
     (Greek on the list: "sh" heard as "s"); see prompts.ACCENT_RULES. None if it can't tell."""
@@ -184,6 +260,8 @@ class CloudEditor:
         self._record(r)  # a declined reply is still billed, so count it first
         if r.stop_reason == "refusal":
             raise RuntimeError("Claude declined this one")
+        if r.stop_reason == "max_tokens":  # the end would be missing
+            raise RuntimeError("the reply was cut off at the length limit")
         return "".join(b.text for b in r.content if b.type == "text").strip()
 
     def _run(self, kind, user, max_tokens, local_call, timeout=None):
@@ -197,14 +275,21 @@ class CloudEditor:
                 self.broken = "the API key was rejected"
                 print(f"[cloud] {self.broken} ({type(e).__name__}); using the local model")
             except Exception as e:
-                print(f"[cloud] unavailable ({type(e).__name__}); using the local model this time")
+                why = str(e)[:60] if isinstance(e, RuntimeError) else type(e).__name__
+                print(f"[cloud] unavailable ({why}); "
+                      f"{'using the local model this time' if local_call else 'kept as said'}")
+        if local_call is None:
+            return None
         ed = self.fallback()
         return local_call(ed) if ed else None
 
     def clean(self, text, style, vocab, corrections=(), screen=None):
+        parts, gaps = split_into_parts(text)
+        if len(parts) > 1:
+            return clean_in_parts(self, parts, gaps, style, vocab, corrections, screen)
         kind = AIEditor.clean_kind(corrections, screen)
         out = self._run(kind, AIEditor._clean_input(style, vocab, text, corrections, screen),
-                        min(1200, 3 * len(text.split()) + 60),
+                        3 * len(text.split()) + 60,
                         lambda ed: ed.clean(text, style, vocab, corrections))
         return out if out is not None else text
 
@@ -282,7 +367,10 @@ class OpenAIEditor:
                 body["max_completion_tokens"] = max_tokens
             try:
                 data = self._post(body)
-                return (data["choices"][0]["message"].get("content") or "").strip()
+                choice = data["choices"][0]
+                if choice.get("finish_reason") == "length":  # the end would be missing
+                    raise ValueError("the reply was cut off at the length limit")
+                return (choice["message"].get("content") or "").strip()
             except urllib.error.HTTPError as e:
                 detail = e.read().decode(errors="ignore")[:300]
                 if e.code == 400 and "temperature" in detail and "temperature" not in self.dropped:
@@ -301,19 +389,26 @@ class OpenAIEditor:
                 out = self._complete(AIEditor._messages(kind, user, self.accent), max_tokens)
                 print(f"[cloud] {self.model} edited in {time.time() - t:.2f}s")
                 return out
-            except RuntimeError as e:
+            except (RuntimeError, ValueError) as e:
                 if str(e).startswith(("401", "403")):
                     self.broken = "the API key was rejected"
-                print(f"[cloud] {self.model} unavailable ({str(e)[:80]}); using the local model")
+                print(f"[cloud] {self.model} unavailable ({str(e)[:80]}); "
+                      f"{'using the local model' if local_call else 'kept as said'}")
             except Exception as e:
-                print(f"[cloud] unavailable ({type(e).__name__}); using the local model this time")
+                print(f"[cloud] unavailable ({type(e).__name__}); "
+                      f"{'using the local model this time' if local_call else 'kept as said'}")
+        if local_call is None:
+            return None
         ed = self.fallback()
         return local_call(ed) if ed else None
 
     def clean(self, text, style, vocab, corrections=(), screen=None):
+        parts, gaps = split_into_parts(text)
+        if len(parts) > 1:
+            return clean_in_parts(self, parts, gaps, style, vocab, corrections, screen)
         kind = AIEditor.clean_kind(corrections, screen)
         out = self._run(kind, AIEditor._clean_input(style, vocab, text, corrections, screen),
-                        min(1200, 3 * len(text.split()) + 60),
+                        3 * len(text.split()) + 60,
                         lambda ed: ed.clean(text, style, vocab, corrections))
         return out if out is not None else text
 
