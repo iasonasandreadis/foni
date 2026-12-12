@@ -102,8 +102,8 @@ def test_claude_checks_every_dictation_the_mac_model_only_messy_ones():
 
 
 def test_words_from_the_screen_may_fix_a_mishearing_but_not_replace_what_you_said():
-    assert not faithful_edit("riding them", "writing them")      # half the words changed
-    assert faithful_edit("riding them", "writing them", nearby=SCREEN)  # but "writing" is on screen
+    assert faithful_edit("riding them", "writing them", nearby=SCREEN)  # "writing" is on screen
+    assert not faithful_edit("riding them", "selling them")      # a different word: rewording
     assert not faithful_edit("ok", "I'm supposed to be writing the suggestions on the scripts.",
                              nearby=SCREEN)
 

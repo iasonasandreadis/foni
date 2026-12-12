@@ -1,6 +1,7 @@
 """AI in the cloud, with your own account: Claude, or any OpenAI-style service."""
 import getpass
 import json
+import queue
 import re
 import subprocess
 import threading
@@ -143,6 +144,13 @@ class ClaudeSpend:
         return s
 
 
+def reply_budget(text):
+    """How long the AI's reply may be, in tokens: the letters in the dictation plus 100. Greek
+    takes about 0.7 tokens a letter, English 0.3; a limit of 3 tokens a word cut a 20-word Greek
+    dictation off, and Foni then loaded the 4 GB Mac model to clean it instead."""
+    return len(text) + 100
+
+
 PART_WORDS = 250  # a long dictation is cleaned in parts of about this many words, all at once
 
 
@@ -205,7 +213,7 @@ def clean_in_parts(editor, parts, gaps, style, vocab, corrections, screen):
 
     def one(part):
         out = editor._run(kind, AIEditor._clean_input(style, vocab, part, corrections, screen),
-                          3 * len(part.split()) + 60, None)
+                          reply_budget(part), None)
         if out and plausible_edit(part, out) and faithful_edit(part, out, vocab, screen or ""):
             return out
         if out:
@@ -216,6 +224,39 @@ def clean_in_parts(editor, parts, gaps, style, vocab, corrections, screen):
         cleaned = list(pool.map(one, parts))
     print(f"[cloud] long dictation: {len(parts)} parts cleaned at once in {time.time() - t:.2f}s")
     return join_parts(cleaned, gaps)
+
+
+def first_answer(call, hedge, worth_retrying=lambda e: True):
+    """call() in the background. If it hasn't answered after `hedge` seconds (a hung
+    connection), call() again and use whichever answers first; if it fails in a way worth
+    retrying, call() again at once. At most two calls; the slower one is left to finish."""
+    answers = queue.Queue()
+
+    def run():
+        try:
+            answers.put((True, call()))
+        except Exception as e:
+            answers.put((False, e))
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        ok, got = answers.get(timeout=hedge)
+        if ok:
+            return got
+        if not worth_retrying(got):
+            raise got
+        waiting = 1
+        print(f"[cloud] {type(got).__name__}; asking again")
+    except queue.Empty:
+        waiting = 2
+        print(f"[cloud] no answer after {hedge:.1f}s; asking again")
+    threading.Thread(target=run, daemon=True).start()
+    last = None
+    while waiting:
+        ok, got = answers.get()  # every call has its own time limit, so this ends
+        if ok:
+            return got
+        last, waiting = got, waiting - 1
+    raise last
 
 
 def mac_accent():
@@ -234,6 +275,8 @@ class CloudEditor:
     text around your cursor), never audio.
     Whenever Claude can't be reached, it quietly uses the local model instead."""
 
+    HEDGE = 2.5  # seconds without an answer (more for long text) before asking a second time
+
     def __init__(self, api_key, model, fallback, meter=None):
         import anthropic
         self.anthropic = anthropic
@@ -241,6 +284,11 @@ class CloudEditor:
         self.model, self.fallback, self.meter = model, fallback, meter
         self.broken = None  # set when the key itself is rejected, so we stop trying it
         self.accent = mac_accent()
+
+    def warm(self):
+        """A free request (which model this is): opens the connection and loads the code that
+        reads replies, so the first dictation doesn't wait for that. Nothing is charged."""
+        self.client.models.retrieve(self.model)
 
     def _record(self, r, edit=True):
         if self.meter is not None and getattr(r, "usage", None) is not None:
@@ -251,8 +299,17 @@ class CloudEditor:
     def _ask(self, kind, user, max_tokens, timeout=None):
         # same instructions and examples as the local model
         msgs = AIEditor._messages(kind, user, self.accent)
-        client = self.client.with_options(timeout=timeout) if timeout else self.client
-        r = client.messages.create(
+        if timeout:  # conversation notes: one long request, patiently
+            return self._create(msgs, max_tokens, timeout, retries=1)
+        # A reply normally takes about 0.7 s plus 0.015 s a word. On a bad connection one
+        # hung for 7-15 s; so if it's well past that, ask again and use whichever answers first.
+        words = max(0, (max_tokens - 100) // 6)  # about six letters a word
+        hedge = self.HEDGE * max(1.0, 0.7 + 0.015 * words)
+        return first_answer(lambda: self._create(msgs, max_tokens, hedge + 8, retries=0),
+                            hedge, self._worth_retrying)
+
+    def _create(self, msgs, max_tokens, timeout, retries):
+        r = self.client.with_options(timeout=timeout, max_retries=retries).messages.create(
             model=self.model, max_tokens=max_tokens,
             system=msgs[0]["content"], messages=msgs[1:],
             thinking={"type": "disabled"},  # a cleanup needs speed, not deliberation
@@ -263,6 +320,13 @@ class CloudEditor:
         if r.stop_reason == "max_tokens":  # the end would be missing
             raise RuntimeError("the reply was cut off at the length limit")
         return "".join(b.text for b in r.content if b.type == "text").strip()
+
+    def _worth_retrying(self, e):
+        """A network problem or a busy server: asking again may work. A rejected key, a refusal
+        or a cut-off reply would only happen again."""
+        a = self.anthropic
+        return isinstance(e, (a.APIConnectionError, a.RateLimitError, a.InternalServerError)) or (
+            isinstance(e, a.APIStatusError) and e.status_code >= 500)
 
     def _run(self, kind, user, max_tokens, local_call, timeout=None):
         if not self.broken:
@@ -289,7 +353,7 @@ class CloudEditor:
             return clean_in_parts(self, parts, gaps, style, vocab, corrections, screen)
         kind = AIEditor.clean_kind(corrections, screen)
         out = self._run(kind, AIEditor._clean_input(style, vocab, text, corrections, screen),
-                        3 * len(text.split()) + 60,
+                        reply_budget(text),
                         lambda ed: ed.clean(text, style, vocab, corrections))
         return out if out is not None else text
 
@@ -347,6 +411,9 @@ class OpenAIEditor:
         self.broken = None
         self.accent = mac_accent()
         self.dropped = set()  # parameters this service rejected (some models refuse temperature)
+
+    def warm(self):
+        pass  # services differ too much for a free request; the code is loaded already
 
     def _post(self, body):
         import urllib.request
@@ -408,7 +475,7 @@ class OpenAIEditor:
             return clean_in_parts(self, parts, gaps, style, vocab, corrections, screen)
         kind = AIEditor.clean_kind(corrections, screen)
         out = self._run(kind, AIEditor._clean_input(style, vocab, text, corrections, screen),
-                        3 * len(text.split()) + 60,
+                        reply_budget(text),
                         lambda ed: ed.clean(text, style, vocab, corrections))
         return out if out is not None else text
 

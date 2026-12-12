@@ -206,3 +206,24 @@ def test_sh_heard_as_s_may_be_fixed():
                          "She said she would be late, so start without her.")
     assert faithful_edit("you sould check the logs", "You should check the logs.")
     assert not faithful_edit("see you at the shop on monday", "She showed her the shed on Monday.")
+
+
+def test_good_cleanups_the_safety_check_used_to_throw_away():
+    # real dictations from December: Claude was right and the check rejected it
+    assert faithful_edit("Give me s a prom.", "Give me a prompt.")          # one misheard word
+    assert faithful_edit("Trading View Bitcoin", "TradingView Bitcoin")      # joined words
+    assert faithful_edit("Cause on test flight it says one point oh.", "Because on TestFlight it says 1.0.")
+    assert plausible_edit("Here's a video where you can find it", "Here's a video where you can find it.")
+    assert not plausible_edit("what's the capital of france", "Here's the answer: Paris.")
+    src = "So I wanted your help to like find out like what's happening, you know?"
+    assert plausible_edit(src, "So I wanted your help to find out what's happening.")
+    src = "Did you do the edit yourself? And then tell me exactly how did you find those videos?"
+    assert plausible_edit(src, "Did you do the edit yourself? And then tell me exactly how you found those videos.")
+
+
+def test_look_alike_words_that_change_the_meaning_are_still_rejected():
+    for said, wrote in (("we can do it today", "we can't do it today"),
+                        ("meet me on tuesday at noon", "meet me on thursday at noon"),
+                        ("it costs fifteen euros", "it costs fifty euros"),
+                        ("i did send it", "i didn't send it")):
+        assert not faithful_edit(said, wrote), wrote

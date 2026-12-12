@@ -28,10 +28,13 @@ RESTATED_RE = re.compile(
     r"\b((?:[\w'’-]+\s+){0,3}[\w'’-]+)[,.;]?\s+(?:oh,?\s+)?(?:i meant|i mean|no wait|sorry)[,.;:]?\s+"
     r"(\1)\b", re.IGNORECASE)
 COUNTED_LIST_RE = re.compile(r"\bone\b.*\btwo\b.*\bthree\b", re.IGNORECASE | re.DOTALL)
-# A question asked by way of "tell me / ask them / let me know": the AI may write it without "?"
+# A question asked by way of "tell me / ask them / let me know / I don't understand": the AI
+# may write it without "?" ("tell me exactly how did you find it?" → "…how you found it.")
 ASKS_RE = re.compile(
-    r"\b(?:tell|ask|show|explain(?: to)?|let)(?:\s+(?:me|us|him|her|them|you))?(?:\s+know)?[,:]?\s+"
-    r"(?:how|what|why|when|where|who|which|whether|if)\b", re.IGNORECASE)
+    r"\b(?:tell|ask|show|explain(?: to)?|let|understand|wonder(?:ing)?|find out|figure out)"
+    r"(?:\s+(?:me|us|him|her|them|you))?(?:\s+know)?(?:\s+\w+){0,2}?[,:]?\s+"
+    r"(?:how|what|what's|why|when|where|who|which|whether|if)\b"
+    r"|,?\s*you know\s*\?\s*$", re.IGNORECASE)  # "…, you know?" is a filler, not a question
 
 APP_STYLES = [
     (("Messages", "WhatsApp", "Telegram", "Signal", "Slack", "Discord", "Messenger",
@@ -138,7 +141,9 @@ def plausible_edit(src, out):
     said, wrote = _plain_words(src), _plain_words(out)
     if len(said) >= 40 and len(set(said[-10:]) & set(wrote[-15:])) < 2:
         return False
-    if re.match(r"(?i)(here is|here's|sure|certainly|i'm sorry|as an ai)\b", out):
+    # the AI answering ("Here's…", "Sure…"), unless that's how you started too ("Here's a video…")
+    opener = re.match(r"(?i)(here is|here's|sure|certainly|i'm sorry|as an ai)\b", out)
+    if opener and _first_word(src) != _first_word(opener.group(1)):
         return False
     # never lose a question; but "tell me, how does it work?" may become "tell me how it works"
     asked = re.findall(r"[^.?!]*\?", src)
@@ -153,6 +158,11 @@ def plausible_edit(src, out):
 
 def _plain_words(s):
     return re.findall(r"[\w']+", s.replace("’", "'").lower())
+
+
+def _first_word(s):
+    words = _plain_words(s)
+    return re.sub(r"'s$", "", words[0]) if words else ""
 
 
 def faithful_edit(src, out, allowed=(), nearby=""):
@@ -179,11 +189,49 @@ def faithful_edit(src, out, allowed=(), nearby=""):
     said = {_sh_as_s(w) for w in src_w}
     sh_fixes = [w for w in new if "sh" in w and _sh_as_s(w) in said]
     kept_in_order += len(sh_fixes)
+    # Words joined or split ("Trading View" → "TradingView", "test flight" → "TestFlight"):
+    # the same words. Rejected as rewording before.
+    joined = {"".join(src_w[i:i + k]) for k in (2, 3) for i in range(len(src_w) - k + 1)}
+    fixed = {i for i, w in enumerate(out_w) if i not in matched and w in joined}
+    for i in range(len(out_w)):
+        for k in (3, 2):
+            span = range(i, i + k)
+            if (i + k <= len(out_w) and not (set(span) & (matched | fixed))
+                    and "".join(out_w[i:i + k]) in present):
+                fixed |= set(span)
+    kept_in_order += len(fixed)
+    # One misheard word fixed to a similar one ("prom" → "prompt", "where" → "where's"), or
+    # one in eight in a longer dictation: "Give me s a prom." → "Give me a prompt." was rejected.
+    left = [w for i, w in enumerate(src_w) if i not in {b.a + j for b in blocks for j in range(b.size)}]
+    similar = sum(1 for i, w in enumerate(out_w)
+                  if i not in matched and i not in fixed and w not in sh_fixes and len(w) >= 3
+                  and any(difflib.SequenceMatcher(None, w, s).ratio() >= 0.75
+                          and not _changes_meaning(s, w) for s in left))
+    kept_in_order += min(similar, max(1, len(src_w) // 8))
     if nearby:
         near = set(_plain_words(nearby))
-        from_screen = sum(1 for w in new if w in near and w not in sh_fixes)
+        from_screen = sum(1 for i, w in enumerate(out_w) if i not in matched and i not in fixed
+                          and w in near and w not in sh_fixes)
         kept_in_order += min(from_screen, max(2, len(src_w) // 5))
     return kept_in_order >= 0.85 * len(out_w)
+
+
+NUMBER_WORDS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                "fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty "
+                "sixty seventy eighty ninety hundred thousand million").split()
+# Words that look alike but mean something else: never a "misheard word" fix
+_DAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+_MONTHS = ("january february march april may june july august september october november "
+           "december").split()
+_KINDS = [set(_DAYS), set(_MONTHS), set(NUMBER_WORDS)]
+
+
+def _changes_meaning(a, b):
+    """"can" → "can't", "Tuesday" → "Thursday", "fifteen" → "fifty": not a spelling fix."""
+    neg = lambda w: w.endswith("n't") or w in ("not", "no", "never")
+    if neg(a) != neg(b) or a.rstrip("t").rstrip("'n") == b or b.rstrip("t").rstrip("'n") == a:
+        return True
+    return any(a in k and b in k for k in _KINDS)
 
 
 def _sh_as_s(word):

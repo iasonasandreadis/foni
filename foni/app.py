@@ -195,6 +195,7 @@ class Foni(rumps.App):
         self.transcriber = None
         self.editor = None            # AI editor: loaded on demand, freed when idle
         self.cloud = None             # Claude or OpenAI-style editor (when the AI runs in the cloud)
+        self.cloud_lock = threading.Lock()  # set up once, even when Foni's start and a dictation race
         self.cloud_dirty = False
         self.spend = ClaudeSpend()    # what Claude has charged so far (menu → Claude spend)
         self.spend_shown = -1
@@ -648,8 +649,24 @@ class Foni(rumps.App):
         save_config(self.cfg)
 
     # ---- cloud AI editing (Claude Haiku)
+    def _warm_cloud(self):
+        """Set up the cloud AI as Foni starts: its code loaded and a free request made (no
+        dictation is sent and nothing is charged), so the first dictation isn't slower."""
+        t = time.time()
+        try:
+            ai = self._get_ai()
+            if ai is self.cloud and self.cloud is not None:
+                self.cloud.warm()
+                print(f"[cloud] ready in {time.time() - t:.1f}s")
+        except Exception as e:
+            print(f"[cloud] couldn't get ready ({type(e).__name__}); it will on the first dictation")
+
     def _get_ai(self):
         """The editor for this dictation: the cloud service you set up, else the Mac model."""
+        with self.cloud_lock:
+            return self._get_ai_locked()
+
+    def _get_ai_locked(self):
         engine = self.cfg.get("ai_engine")
         if engine in ("cloud", "openai") and self.cloud is None:
             if engine == "cloud":
@@ -1376,6 +1393,9 @@ class Foni(rumps.App):
                 self.editor_ready.clear()
             threading.Thread(target=self._load_editor, kwargs={"warm_only": True},
                              daemon=True).start()
+        # Claude: set it up now, not during your first dictation (that one took 2.5 s longer)
+        if self.cfg.get("ai_engine") in ("cloud", "openai"):
+            threading.Thread(target=self._warm_cloud, daemon=True).start()
         while True:
             try:
                 job = self.jobs.get(timeout=1)

@@ -49,7 +49,8 @@ class FakeMessages:
 def claude(tmp_path):
     local, fake = FakeLocal(), FakeMessages()
     ed = CloudEditor("not-a-real-key", "claude-haiku-5-5", lambda: local, meter=ClaudeSpend(tmp_path / "s.json"))
-    ed.client = types.SimpleNamespace(messages=fake)
+    ed.client = types.SimpleNamespace(messages=fake, options=[])
+    ed.client.with_options = lambda **kw: (ed.client.options.append(kw), ed.client)[1]
     return ed, fake, local
 
 
@@ -200,7 +201,8 @@ def test_parts_are_cleaned_at_once_and_a_failed_or_cut_off_part_is_kept_as_said(
                                      content=[types.SimpleNamespace(type="text", text=said.upper())])
     fake.create = create
     out = ed.clean(LONG, "general", [])
-    assert max(seen) - min(seen) < 0.15                          # all sent at the same time
+    first = sorted(seen)[:5]                                     # (the failed part is asked twice)
+    assert max(first) - min(first) < 0.15                        # all sent at the same time
     assert out.startswith("THIS IS SENTENCE NUMBER 0 ")          # cleaned
     assert "This is sentence number 20 of" in out                # cut off: kept as said
     assert "This is sentence number 40 of" in out                # failed: kept as said
@@ -233,3 +235,69 @@ def test_a_part_that_fails_the_safety_checks_is_kept_as_said_and_the_rest_cleane
     out = ed.clean(LONG, "general", [])
     assert "This is sentence number 20 of" in out and "answer" not in out.lower()
     assert out.startswith("THIS IS SENTENCE NUMBER 0 ") and out.endswith("STUDYING ABROAD.")
+
+
+# ---- a hung connection: Claude took 7-15 s on bad days; now a second request goes out
+def _reply(text="OK"):
+    usage = types.SimpleNamespace(input_tokens=1, output_tokens=1,
+                                  cache_creation_input_tokens=0, cache_read_input_tokens=None)
+    return types.SimpleNamespace(stop_reason="end_turn", usage=usage,
+                                 content=[types.SimpleNamespace(type="text", text=text)])
+
+
+def test_a_hung_request_is_asked_again_and_the_first_answer_used(claude):
+    import time as t
+    ed, fake, _ = claude
+    ed.HEDGE = 0.2
+    calls = []
+
+    def create(**kw):
+        calls.append(t.monotonic())
+        if len(calls) == 1:
+            t.sleep(3)                    # hangs
+            return _reply("late")
+        return _reply("Hello there friend.")
+    fake.create = create
+    start = t.monotonic()
+    assert ed.clean("hello there friend", "general", []) == "Hello there friend."
+    assert t.monotonic() - start < 1 and len(calls) == 2
+    assert all(o["max_retries"] == 0 for o in ed.client.options)  # no hidden waits
+
+
+def test_asks_again_after_a_network_error_but_not_after_a_rejected_key(claude):
+    ed, fake, local = claude
+    calls = []
+
+    def flaky(**kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise _err(anthropic.APIConnectionError)
+        return _reply("Hi.")
+    fake.create = flaky
+    assert ed.clean("hi", "general", []) == "Hi." and len(calls) == 2 and local.used == 0
+    calls.clear()
+
+    def bad_key(**kw):
+        calls.append(1)
+        raise _err(anthropic.AuthenticationError)
+    fake.create = bad_key
+    ed.clean("hi", "general", [])
+    assert len(calls) == 1 and ed.broken
+
+
+def test_claude_is_set_up_with_a_free_request(claude):
+    ed, _, _ = claude
+    asked = []
+    ed.client.models = types.SimpleNamespace(retrieve=lambda m: asked.append(m))
+    ed.warm()
+    assert asked == ["claude-haiku-5-5"]
+
+
+def test_a_greek_dictation_has_room_for_the_whole_reply(claude):
+    # 12 Dec: a 20-word Greek dictation needed 135 tokens; the limit was 3 a word + 60 = 120
+    from foni.ai_cloud import reply_budget
+    greek = "Η αλήθεια είναι ότι το εργαλείο δεν δουλεύει πάρα πολύ καλά, μου φαίνεται ότι πρέπει να το φτιάξουμε σήμερα"
+    assert reply_budget(greek) >= 0.7 * len(greek) * 1.3        # Greek: about 0.7 tokens a letter
+    ed, fake, _ = claude
+    ed.clean(greek, "general", [])
+    assert fake.calls[-1]["max_tokens"] == reply_budget(greek)
