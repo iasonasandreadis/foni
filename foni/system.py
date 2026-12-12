@@ -1,4 +1,7 @@
+import threading
 import time
+
+import objc
 from AppKit import (
     NSPasteboard,
     NSPasteboardItem,
@@ -6,6 +9,7 @@ from AppKit import (
     NSSound,
     NSWorkspace,
 )
+from Foundation import NSObject
 from ApplicationServices import (
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
@@ -122,17 +126,47 @@ def grab_selection():
     return (str(selected) if selected else None), saved
 
 
+class _PasteWatcher(NSObject, protocols=[objc.protocolNamed("NSPasteboardItemDataProvider")]):
+    """Hands over the text when an app reads the clipboard, and says that it happened."""
+
+    def initWithText_(self, text):
+        self = objc.super(_PasteWatcher, self).init()
+        self.text, self.read = text, threading.Event()
+        return self
+
+    def pasteboard_item_provideDataForType_(self, pasteboard, item, kind):
+        item.setString_forType_(self.text, kind)
+        self.read.set()
+
+    def pasteboardFinishedWithDataProvider_(self, pasteboard):
+        pass
+
+
+PASTE_WAIT = 2.5  # seconds: at most this long for the app to take the text
+HOLD = 1.0        # and the text stays at least this long: a clipboard manager may read it first
+
+
 def type_text(text, saved=None):
-    """Paste text into the focused app, then put the user's clipboard back."""
+    """Paste text into the focused app, then put the user's clipboard back once the app has
+    taken the text. It was put back after a fixed 0.4 s: an app busy at that moment (Claude
+    while an agent was working) read the clipboard too late and pasted what you had copied
+    before (a web address) instead of your dictation."""
     pb = NSPasteboard.generalPasteboard()
     if saved is None:
         saved = snapshot_clipboard()
+    watcher = _PasteWatcher.alloc().initWithText_(text)
+    item = NSPasteboardItem.alloc().init()
+    item.setDataProvider_forTypes_(watcher, [NSPasteboardTypeString])
     pb.clearContents()
-    pb.setString_forType_(text, NSPasteboardTypeString)
+    pb.writeObjects_([item])
+    ours = pb.changeCount()
     time.sleep(0.02)
+    pressed = time.monotonic()
     press_cmd(9)  # 'v'
-    time.sleep(0.4)
-    restore_clipboard(saved)
+    if watcher.read.wait(PASTE_WAIT):  # let it finish pasting
+        time.sleep(max(0.15, pressed + HOLD - time.monotonic()))
+    if pb.changeCount() == ours:  # not if you've copied something else since
+        restore_clipboard(saved)
 
 
 # ---------------------------------------------------------------- where will the text go?
